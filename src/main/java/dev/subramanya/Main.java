@@ -1,188 +1,170 @@
 package dev.subramanya;
 
-// Import the Picocli classes we need
 import picocli.CommandLine;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Parameters;
+import picocli.CommandLine.Option;
+import com.fasterxml.jackson.databind.ObjectMapper;
 
-// Import Java utilities
-import java.io.BufferedReader;
-import java.io.IOException;
-import java.io.InputStreamReader;
-import java.nio.file.Files;
-import java.nio.file.Path;
+import java.nio.file.*;
+import java.util.*;
 import java.util.concurrent.Callable;
-import java.util.stream.Stream;
 
-/**
- * This is our main CLI program.
- * It has subcommands:
- *   - ls    → list files
- *   - show  → show file contents
- *   - shell → interactive mode
- */
 @Command(
-        name = "mini",                                    // The base command name
-        description = "A very tiny CLI program",          // Help description
-        version = "mini 1.0.0",                           // Version string
-        mixinStandardHelpOptions = true,                  // Add --help, --version
-        subcommands = {                                   // Register subcommands
-                Main.LsCommand.class,
-                Main.ShowCommand.class,
-                Main.ShellCommand.class
-        }
+        name = "mygit",
+        description = "Mini Git-like version control",
+        subcommands = {
+                Main.Init.class,
+                Main.Add.class,
+                Main.CommitCmd.class,
+                Main.Log.class,
+                Main.Revert.class
+        },
+        mixinStandardHelpOptions = true
 )
 public class Main implements Runnable {
-
-    /**
-     * Java entry point.
-     * This creates a Picocli "CommandLine" object around Main,
-     * and passes the command line arguments to it.
-     */
     public static void main(String[] args) {
-        // Wrap Main in a CommandLine object
-        CommandLine cli = new CommandLine(new Main());
-
-        // Execute the CLI with the provided args
-        int exitCode = cli.execute(args);
-
-        // Exit program with that code
-        System.exit(exitCode);
+        int code = new CommandLine(new Main()).execute(args);
+        System.exit(code);
     }
 
-    /**
-     * If user types just "mini" with no arguments,
-     * this will run and show help text.
-     */
-    @Override
-    public void run() {
+    @Override public void run() {
         new CommandLine(this).usage(System.out);
     }
 
-    // ======================
-    // Subcommand: mini ls
-    // ======================
-    @Command(
-            name = "ls",
-            description = "List files in a directory (default: current directory)"
-    )
-    static class LsCommand implements Callable<Integer> {
-
-        // Argument: the directory to list (optional)
-        @Parameters(
-                index = "0",                     // first argument
-                arity = "0..1",                  // 0 or 1 args
-                paramLabel = "DIR",              // label in help
-                description = "Directory to list (default is current directory)"
-        )
-        Path dir = Path.of(".");                 // default value is "."
-
-        @Override
-        public Integer call() {
-            try (Stream<Path> paths = Files.list(dir)) {
-                // Print every file/directory name
-                paths.forEach(path -> System.out.println(path.getFileName()));
-                return 0; // success
-            } catch (IOException e) {
-                System.err.println("Error: " + e.getMessage());
-                return 1; // error exit code
-            }
-        }
-    }
-
-    // ======================
-    // Subcommand: mini show <file>
-    // ======================
-    @Command(
-            name = "show",
-            description = "Show the contents of a file"
-    )
-    static class ShowCommand implements Callable<Integer> {
-
-        // Argument: the file to display
-        @Parameters(
-                index = "0",                     // first and only argument
-                paramLabel = "FILE",             // label in help
-                description = "File to display"
-        )
-        Path file;                               // no default, must be given
-
-        @Override
-        public Integer call() {
+    // === init ===
+    @Command(name = "init", description = "Initialize repo")
+    static class Init implements Callable<Integer> {
+        @Override public Integer call() {
             try {
-                if (!Files.exists(file)) {
-                    System.err.println("Error: file not found: " + file);
-                    return 2;
-                }
-
-                // Read whole file into a string
-                String contents = Files.readString(file);
-                System.out.print(contents);
-                return 0; // success
-            } catch (IOException e) {
-                System.err.println("Error reading file: " + e.getMessage());
-                return 1; // error exit code
-            }
+                Repo.init();
+                System.out.println("Initialized empty mygit repo in " + Repo.gitDir.toAbsolutePath());
+                return 0;
+            } catch (Exception e) { e.printStackTrace(); return 1; }
         }
     }
 
-    // ======================
-    // Subcommand: mini shell
-    // ======================
-    @Command(
-            name = "shell",
-            description = "Interactive mode (type commands like 'ls', 'show file', 'exit')"
-    )
-    static class ShellCommand implements Callable<Integer> {
+    // === add ===
+    @Command(name = "add", description = "Add file to staging")
+    static class Add implements Callable<Integer> {
+        @Parameters(index = "0", description = "File to add") Path file;
 
-        @Override
-        public Integer call() {
-            // Create a root CLI parser that knows about all commands
-            CommandLine root = new CommandLine(new Main());
+        @Override public Integer call() {
+            try {
+                byte[] content = Files.readAllBytes(file);
+                String hash = GitUtils.sha1(content);
 
-            try (BufferedReader in = new BufferedReader(new InputStreamReader(System.in))) {
-                System.out.println("mygit shell — type 'exit' to quit");
+                Path blobPath = Repo.objectsDir.resolve(hash);
+                if (!Files.exists(blobPath)) GitUtils.writeFile(blobPath, content);
 
-                while (true) {
-                    // Print prompt
-                    System.out.print("mygit> ");
+                Map<String,String> index = FileIndex.load();
+                index.put(file.toString(), hash);
+                FileIndex.save(index);
 
-                    // Read a line from user
-                    String line = in.readLine();
+                System.out.println("Staged " + file + " (hash=" + hash + ")");
+                return 0;
+            } catch (Exception e) { e.printStackTrace(); return 1; }
+        }
+    }
 
-                    // End of input (Ctrl+D)
-                    if (line == null) break;
+    // === commit ===
+    @Command(name = "commit", description = "Commit staged files")
+    static class CommitCmd implements Callable<Integer> {
+        @Option(names={"-m","--message"}, required=true) String message;
 
-                    line = line.trim();
+        @Override public Integer call() {
+            try {
+                Map<String,String> index = FileIndex.load();
+                if (index.isEmpty()) {
+                    System.out.println("Nothing to commit!");
+                    return 0;
+                }
 
-                    // Ignore empty lines
-                    if (line.isEmpty()) continue;
+                long nextId = Files.list(Repo.commitsDir).count() + 1;
+                String commitId = String.valueOf(nextId);
 
-                    // Exit commands
-                    if (line.equalsIgnoreCase("exit") || line.equalsIgnoreCase("quit")) {
-                        break;
-                    }
+                Commit commit = new Commit(commitId, message, new Date().toString(), index);
 
-                    // Split input by spaces into arguments
-                    String[] args = line.split("\\s+");
+                Path commitFile = Repo.commitsDir.resolve(commitId + ".json");
+                ObjectMapper mapper = new ObjectMapper();
+                mapper.writerWithDefaultPrettyPrinter().writeValue(commitFile.toFile(), commit);
 
-                    // Execute as if typed at CLI
-                    try {
-                        int code = root.execute(args);
-                        if (code != 0) {
-                            System.err.println("Command failed with exit code " + code);
-                        }
-                    } catch (Exception e) {
-                        System.err.println("Error running command: " + e.getMessage());
+                System.out.println("Committed as " + commitId + " with message: " + message);
+
+                FileIndex.save(new HashMap<>()); // clear staging
+
+                return 0;
+            } catch (Exception e) { e.printStackTrace(); return 1; }
+        }
+    }
+
+    // === log ===
+    @Command(name = "log", description = "Show commit history")
+    static class Log implements Callable<Integer> {
+        @Override public Integer call() {
+            try {
+                ObjectMapper mapper = new ObjectMapper();
+                Files.list(Repo.commitsDir)
+                        .sorted(Comparator.reverseOrder())
+                        .forEach(path -> {
+                            try {
+                                Commit c = mapper.readValue(path.toFile(), Commit.class);
+                                System.out.println("Commit " + c.id + ": " + c.message + " (" + c.timestamp + ")");
+                            } catch (Exception e) { e.printStackTrace(); }
+                        });
+                return 0;
+            } catch (Exception e) { e.printStackTrace(); return 1; }
+        }
+    }
+
+    // === revert (safer) ===
+    // === revert (safe) ===
+    @Command(name = "revert", description = "Revert to a commit snapshot")
+    static class Revert implements Callable<Integer> {
+        @Parameters(index="0", description="Commit ID to revert") String id;
+
+        @Override public Integer call() {
+            try {
+                Path commitFile = Repo.commitsDir.resolve(id + ".json");
+                if (!Files.exists(commitFile)) {
+                    System.out.println("Commit not found: " + id);
+                    return 1;
+                }
+
+                ObjectMapper mapper = new ObjectMapper();
+                Commit commit = mapper.readValue(commitFile.toFile(), Commit.class);
+
+                // 1. validate blobs exist
+                for (var entry : commit.files.entrySet()) {
+                    String hash = entry.getValue();
+                    Path blobPath = Repo.objectsDir.resolve(hash);
+                    if (!Files.exists(blobPath)) {
+                        System.out.println("Error: missing blob " + hash + ". Aborting revert.");
+                        return 1;
                     }
                 }
 
-            } catch (Exception e) {
-                System.err.println("Fatal error in shell: " + e.getMessage());
-                return 1;
-            }
+                // 2. delete everything EXCEPT the .mygit directory
+                Path root = Path.of(".").toAbsolutePath().normalize();
+                Files.walk(root)
+                        .filter(Files::isRegularFile)
+                        .filter(p -> !p.toAbsolutePath().startsWith(Repo.gitDir.toAbsolutePath())) // <-- SKIP .mygit
+                        .forEach(p -> {
+                            try { Files.delete(p); } catch(Exception ignored) {}
+                        });
 
-            return 0; // normal exit
+                // 3. restore files from commit snapshot
+                for (var entry : commit.files.entrySet()) {
+                    String path = entry.getKey();
+                    String hash = entry.getValue();
+                    byte[] content = GitUtils.readFile(Repo.objectsDir.resolve(hash));
+                    GitUtils.writeFile(Path.of(path), content);
+                }
+
+                System.out.println("Reverted to commit " + commit.id + ": " + commit.message);
+                return 0;
+            } catch (Exception e) { e.printStackTrace(); return 1; }
         }
     }
+
 }
